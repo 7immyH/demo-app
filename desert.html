@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Desert Crates</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500&display=swap">
+<style>
+  /* Layout: one full-bleed WebGL canvas with a single quiet hint pinned bottom-left. */
+  :root {
+    --ground: #d8b27c;     /* sand, shown before WebGL paints */
+    --ink: #3a2414;        /* hint text */
+    --chip: rgba(255, 244, 226, 0.72);
+    --chip-edge: rgba(120, 70, 30, 0.18);
+    --font-ui: "Space Grotesk", "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+    color-scheme: light;
+  }
+  html, body { height: 100%; margin: 0; }
+  [hidden] { display: none !important; }
+  body { background: var(--ground); color: var(--ink); overflow: hidden; font-family: var(--font-ui); }
+  #scene { position: fixed; inset: 0; display: block; width: 100%; height: 100%; touch-action: none; }
+  .hint {
+    position: fixed;
+    left: calc(max(16px, env(safe-area-inset-left, 0px)));
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    padding: 8px 12px;
+    font-size: 13px; letter-spacing: 0.02em;
+    background: var(--chip); border: 1px solid var(--chip-edge); border-radius: 999px;
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    max-width: calc(100% - 32px);
+  }
+  .hint button {
+    font: inherit; color: inherit; cursor: pointer;
+    background: transparent; border: 1px solid var(--chip-edge); border-radius: 999px;
+    padding: 3px 10px;
+  }
+  .hint button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .fallback { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px; text-align: center; }
+</style>
+</head>
+<body>
+<canvas id="scene" aria-label="Two weathered wooden crates leaning against each other on open desert sand, with reddish flakes drifting past in the wind"></canvas>
+<div class="hint">
+  <span>Drag to look around · scroll or pinch to zoom</span>
+  <button id="wind" type="button" aria-pressed="true">Pause wind</button>
+</div>
+<div class="fallback" id="fallback" hidden>WebGL isn't available in this browser, so the desert scene can't be drawn.</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+(function () {
+  if (!window.THREE) { document.getElementById('fallback').hidden = false; return; }
+
+  // ---------- deterministic noise ----------
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      let t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  const rand = mulberry32(20261126);
+  const perm = new Uint8Array(512);
+  (function () {
+    const p = [...Array(256).keys()];
+    for (let i = 255; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [p[i], p[j]] = [p[j], p[i]]; }
+    for (let i = 0; i < 512; i++) perm[i] = p[i & 255];
+  })();
+  function fade(t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+  function grad(h, x, y) { const u = (h & 1) ? x : -x, v = (h & 2) ? y : -y; return (h & 4) ? u + v : u + 0.5 * v; }
+  function perlin(x, y) {
+    const X = Math.floor(x) & 255, Y = Math.floor(y) & 255;
+    x -= Math.floor(x); y -= Math.floor(y);
+    const u = fade(x), v = fade(y);
+    const a = perm[X] + Y, b = perm[X + 1] + Y;
+    const l1 = grad(perm[a], x, y) + u * (grad(perm[b], x - 1, y) - grad(perm[a], x, y));
+    const l2 = grad(perm[a + 1], x, y - 1) + u * (grad(perm[b + 1], x - 1, y - 1) - grad(perm[a + 1], x, y - 1));
+    return l1 + v * (l2 - l1);
+  }
+  function fbm(x, y, oct) {
+    let s = 0, a = 1, f = 1, n = 0;
+    for (let i = 0; i < oct; i++) { s += a * perlin(x * f, y * f); n += a; a *= 0.5; f *= 2.03; }
+    return s / n;
+  }
+
+  // Sand height: nearly flat around the crates, rolling dunes further out.
+  function sandHeight(x, z) {
+    const d = Math.hypot(x, z);
+    const near = 0.12 * fbm(x * 0.15, z * 0.15, 3);
+    const duneMask = THREE.MathUtils.smoothstep(d, 18, 220);
+    // Ridged dunes elongated across the prevailing wind (wind blows toward +x).
+    const ridge = 1 - Math.abs(perlin(x * 0.006 + 0.3 * perlin(z * 0.004, 7.1), z * 0.0025));
+    const dunes = 34 * Math.pow(ridge, 2.2) + 10 * fbm(x * 0.004 + 11, z * 0.004 - 3, 4);
+    const far = THREE.MathUtils.smoothstep(d, 300, 2600);
+    return near + duneMask * dunes + far * 60 * fbm(x * 0.0009, z * 0.0009, 3);
+  }
+
+  // ---------- renderer / scene ----------
+  const canvas = document.getElementById('scene');
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  } catch (e) { document.getElementById('fallback').hidden = false; return; }
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.05;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+  const scene = new THREE.Scene();
+  const HORIZON = new THREE.Color('#ecd6b6').convertSRGBToLinear();
+  scene.fog = new THREE.FogExp2(HORIZON.clone(), 0.0011);
+
+  const camera = new THREE.PerspectiveCamera(42, 1, 0.05, 6000);
+  camera.position.set(4.6, 1.55, 5.4);
+
+  const controls = new THREE.OrbitControls(camera, canvas);
+  controls.target.set(-0.35, 0.55, 0);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.06;
+  controls.minDistance = 2.2;
+  controls.maxDistance = 40;
+  controls.maxPolarAngle = Math.PI * 0.485;
+  controls.enablePan = false;
+  controls.update();
+
+  // ---------- sky dome ----------
+  const sunDir = new THREE.Vector3(-0.62, 0.36, 0.42).normalize();
+  const sky = new THREE.Mesh(
+    new THREE.SphereGeometry(5000, 48, 24),
+    new THREE.ShaderMaterial({
+      side: THREE.BackSide, depthWrite: false, fog: false,
+      uniforms: {
+        horizon: { value: HORIZON.clone() },
+        skyLow: { value: new THREE.Color('#a8c7e6').convertSRGBToLinear() },
+        zenith: { value: new THREE.Color('#2f6bb8').convertSRGBToLinear() },
+        sunColor: { value: new THREE.Color('#fff1d6').convertSRGBToLinear() },
+        sunDir: { value: sunDir }
+      },
+      vertexShader: `varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); gl_Position.z = gl_Position.w; }`,
+      fragmentShader: `
+        uniform vec3 horizon, skyLow, zenith, sunColor, sunDir; varying vec3 vDir;
+        void main(){
+          vec3 d = normalize(vDir);
+          float h = clamp(d.y, 0.0, 1.0);
+          vec3 col = mix(horizon, skyLow, smoothstep(0.0, 0.14, h));
+          col = mix(col, zenith, smoothstep(0.06, 0.85, h));
+          float s = max(dot(d, normalize(sunDir)), 0.0);
+          col += sunColor * (pow(s, 900.0) * 6.0 + pow(s, 24.0) * 0.35 + pow(s, 4.0) * 0.12);
+          gl_FragColor = vec4(col, 1.0);
+          #include <tonemapping_fragment>
+          #include <encodings_fragment>
+        }`
+    })
+  );
+  sky.renderOrder = -1;
+  scene.add(sky);
+
+  // ---------- lights ----------
+  scene.add(new THREE.HemisphereLight(0xcfe0ff, 0xc58f58, 0.55));
+  const sun = new THREE.DirectionalLight(0xffe0b5, 2.1);
+  sun.position.copy(sunDir).multiplyScalar(30);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(4096, 4096);
+  const sc = sun.shadow.camera;
+  sc.left = -14; sc.right = 14; sc.top = 14; sc.bottom = -14; sc.near = 1; sc.far = 80;
+  sun.shadow.bias = -0.0004;
+  sun.shadow.normalBias = 0.02;
+  scene.add(sun, sun.target);
+
+  // ---------- canvas textures ----------
+  function canvasTex(size, draw, srgb) {
+    const c = document.createElement('canvas'); c.width = c.height = size;
+    draw(c.getContext('2d'), size);
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    if (srgb) t.encoding = THREE.sRGBEncoding;
+    return t;
+  }
+
+  // Sand grain colour
+  const sandMap = canvasTex(512, (g, s) => {
+    const img = g.createImageData(s, s);
+    for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
+      const n = 0.5 + 0.5 * fbm(x / 64, y / 64, 4);
+      const grain = rand();
+      const i = (y * s + x) * 4;
+      const k = 0.86 + 0.14 * n + (grain - 0.5) * 0.12;
+      img.data[i] = 218 * k; img.data[i + 1] = 178 * k; img.data[i + 2] = 124 * k; img.data[i + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+  }, true);
+
+  // Wind ripples as a bump map (tileable sine bands warped by noise)
+  const rippleMap = canvasTex(512, (g, s) => {
+    const img = g.createImageData(s, s);
+    for (let y = 0; y < s; y++) for (let x = 0; x < s; x++) {
+      const u = x / s, v = y / s;
+      const warp = 0.025 * Math.sin(v * Math.PI * 2 * 3 + Math.sin(u * Math.PI * 2) * 2) +
+                   0.012 * Math.sin(v * Math.PI * 2 * 5);
+      const r = Math.sin((u + warp) * Math.PI * 2 * 18);
+      const val = Math.pow(0.5 + 0.5 * r, 1.6) * 200 + rand() * 40;
+      const i = (y * s + x) * 4;
+      img.data[i] = img.data[i + 1] = img.data[i + 2] = val; img.data[i + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+  }, false);
+
+  // ---------- terrain: polar grid, dense near the crates, sparse at the horizon ----------
+  (function buildSand() {
+    const rings = 190, segs = 256, rMax = 4800;
+    const radii = [0];
+    for (let i = 1; i <= rings; i++) radii.push(0.25 * (Math.pow(rMax / 0.25, i / rings) - 0) );
+    const pos = [], uv = [], idx = [];
+    pos.push(0, sandHeight(0, 0), 0); uv.push(0, 0);
+    for (let i = 1; i <= rings; i++) {
+      for (let j = 0; j < segs; j++) {
+        const a = (j / segs) * Math.PI * 2, r = radii[i];
+        const x = Math.cos(a) * r, z = Math.sin(a) * r;
+        pos.push(x, sandHeight(x, z), z);
+        uv.push(x / 2.4, z / 2.4);
+      }
+    }
+    for (let j = 0; j < segs; j++) idx.push(0, 1 + ((j + 1) % segs), 1 + j);
+    for (let i = 1; i < rings; i++) {
+      const a0 = 1 + (i - 1) * segs, a1 = 1 + i * segs;
+      for (let j = 0; j < segs; j++) {
+        const j1 = (j + 1) % segs;
+        idx.push(a0 + j, a0 + j1, a1 + j, a0 + j1, a1 + j1, a1 + j);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xffffff, map: sandMap, bumpMap: rippleMap, bumpScale: 0.012,
+      roughness: 0.97, metalness: 0
+    });
+    const sand = new THREE.Mesh(geo, mat);
+    sand.receiveShadow = true;
+    scene.add(sand);
+  })();
+
+  // ---------- crates ----------
+  function crateTextures(seed, tint) {
+    const r = mulberry32(seed);
+    const map = canvasTex(512, (g, s) => {
+      const planks = 5, pw = s / planks;
+      for (let p = 0; p < planks; p++) {
+        const shade = 0.82 + r() * 0.22;
+        g.fillStyle = `rgb(${tint[0] * shade | 0},${tint[1] * shade | 0},${tint[2] * shade | 0})`;
+        g.fillRect(0, p * pw, s, pw);
+        // grain streaks
+        for (let k = 0; k < 70; k++) {
+          const y = p * pw + r() * pw, len = 40 + r() * 260, x = r() * s;
+          g.strokeStyle = `rgba(60,35,18,${0.05 + r() * 0.12})`;
+          g.lineWidth = 0.6 + r() * 1.6;
+          g.beginPath(); g.moveTo(x, y);
+          g.bezierCurveTo(x + len * 0.3, y + (r() - 0.5) * 4, x + len * 0.7, y + (r() - 0.5) * 4, x + len, y + (r() - 0.5) * 3);
+          g.stroke();
+        }
+        // knots
+        if (r() < 0.6) {
+          const kx = r() * s, ky = p * pw + pw * (0.3 + r() * 0.4);
+          g.fillStyle = 'rgba(70,40,20,0.45)';
+          g.beginPath(); g.ellipse(kx, ky, 6 + r() * 6, 3 + r() * 3, 0, 0, Math.PI * 2); g.fill();
+        }
+        // gaps between planks
+        g.fillStyle = 'rgba(40,22,10,0.85)';
+        g.fillRect(0, p * pw, s, 3);
+      }
+      // sun bleaching / dust toward the bottom
+      const grd = g.createLinearGradient(0, 0, 0, s);
+      grd.addColorStop(0, 'rgba(255,240,215,0.10)');
+      grd.addColorStop(1, 'rgba(214,176,120,0.35)');
+      g.fillStyle = grd; g.fillRect(0, 0, s, s);
+      // frame boards
+      const fw = s * 0.11;
+      g.fillStyle = `rgba(${tint[0] * 0.72 | 0},${tint[1] * 0.70 | 0},${tint[2] * 0.66 | 0},0.96)`;
+      g.fillRect(0, 0, s, fw); g.fillRect(0, s - fw, s, fw); g.fillRect(0, 0, fw, s); g.fillRect(s - fw, 0, fw, s);
+      g.strokeStyle = 'rgba(30,16,8,0.7)'; g.lineWidth = 3;
+      g.strokeRect(fw, fw, s - 2 * fw, s - 2 * fw); g.strokeRect(1.5, 1.5, s - 3, s - 3);
+      // nails
+      g.fillStyle = 'rgba(45,40,38,0.9)';
+      [[fw / 2, fw / 2], [s - fw / 2, fw / 2], [fw / 2, s - fw / 2], [s - fw / 2, s - fw / 2],
+       [s / 2, fw / 2], [s / 2, s - fw / 2], [fw / 2, s / 2], [s - fw / 2, s / 2]].forEach(([x, y]) => {
+        g.beginPath(); g.arc(x, y, 4, 0, Math.PI * 2); g.fill();
+      });
+    }, true);
+    const bump = canvasTex(256, (g, s) => {
+      g.fillStyle = '#888'; g.fillRect(0, 0, s, s);
+      const planks = 5, pw = s / planks;
+      for (let p = 0; p < planks; p++) {
+        g.fillStyle = '#222'; g.fillRect(0, p * pw, s, 2);
+        for (let k = 0; k < 40; k++) {
+          g.strokeStyle = `rgba(${r() < 0.5 ? '40,40,40' : '200,200,200'},0.25)`;
+          const y = p * pw + r() * pw; g.beginPath(); g.moveTo(r() * s, y); g.lineTo(r() * s, y + (r() - 0.5) * 2); g.stroke();
+        }
+      }
+      const fw = s * 0.11; g.fillStyle = '#c8c8c8';
+      g.fillRect(0, 0, s, fw); g.fillRect(0, s - fw, s, fw); g.fillRect(0, 0, fw, s); g.fillRect(s - fw, 0, fw, s);
+    }, false);
+    return { map, bump };
+  }
+
+  function makeCrate(size, seed, tint) {
+    const t = crateTextures(seed, tint);
+    const mat = new THREE.MeshStandardMaterial({ map: t.map, bumpMap: t.bump, bumpScale: 0.012, roughness: 0.88, metalness: 0 });
+    const m = new THREE.Mesh(new THREE.BoxGeometry(size, size, size), mat);
+    m.castShadow = true; m.receiveShadow = true;
+    return m;
+  }
+
+  const crates = new THREE.Group();
+  scene.add(crates);
+
+  // Crate A stands upright; crate B pivots on its bottom-right edge and leans on A's left face.
+  const sA = 1.2, sB = 0.95, lean = THREE.MathUtils.degToRad(21);
+  const crateA = makeCrate(sA, 11, [176, 128, 82]);
+  crateA.position.set(0, sA / 2 - 0.03, 0);
+  crates.add(crateA);
+
+  const pivotB = new THREE.Group();
+  const faceA = -sA / 2;                   // A's left face, x
+  pivotB.position.set(faceA - sB * Math.sin(lean), -0.03, 0.12);
+  pivotB.rotation.z = -lean;
+  const crateB = makeCrate(sB, 47, [160, 112, 70]);
+  crateB.position.set(-sB / 2, sB / 2, 0);  // box sits left of and above its pivot edge
+  pivotB.add(crateB);
+  crates.add(pivotB);
+
+  crates.rotation.y = 0.35;
+
+  // ---------- drifting reddish flakes ----------
+  const FLAKES = 900;
+  const flakeShape = new THREE.Shape();
+  (function () {
+    const pts = 7;
+    for (let i = 0; i < pts; i++) {
+      const a = (i / pts) * Math.PI * 2, r = 0.5 + rand() * 0.5;
+      const x = Math.cos(a) * r, y = Math.sin(a) * r * 0.75;
+      if (i === 0) flakeShape.moveTo(x, y); else flakeShape.lineTo(x, y);
+    }
+    flakeShape.closePath();
+  })();
+  const flakeGeo = new THREE.ShapeGeometry(flakeShape);
+  const flakeMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85, metalness: 0, side: THREE.DoubleSide });
+  const flakes = new THREE.InstancedMesh(flakeGeo, flakeMat, FLAKES);
+  flakes.castShadow = true;
+  flakes.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  scene.add(flakes);
+
+  const reds = ['#b5321f', '#9e2a1b', '#c8462a', '#8a2317', '#d0573a', '#a8381f', '#c03b2b', '#7d1f15'].map(c => new THREE.Color(c));
+  const F = [];
+  const AREA = 22;
+  function spawn(f, initial) {
+    f.p.set(initial ? (rand() * 2 - 1) * AREA : -AREA - rand() * 4,
+            0.05 + Math.pow(rand(), 1.6) * 3.6,
+            (rand() * 2 - 1) * AREA * (0.35 + 0.65 * rand()));
+    f.v.set(0, 0, 0);
+    f.rest = 0;
+  }
+  for (let i = 0; i < FLAKES; i++) {
+    const f = {
+      p: new THREE.Vector3(), v: new THREE.Vector3(),
+      axis: new THREE.Vector3(rand() - 0.5, rand() - 0.5, rand() - 0.5).normalize(),
+      spin: 2 + rand() * 7, angle: rand() * 6.28, size: 0.035 + Math.pow(rand(), 2) * 0.09,
+      phase: rand() * 100, drag: 0.6 + rand() * 1.2, rest: 0
+    };
+    spawn(f, true);
+    F.push(f);
+    const c = reds[i % reds.length].clone();
+    c.offsetHSL((rand() - 0.5) * 0.03, (rand() - 0.5) * 0.15, (rand() - 0.5) * 0.08);
+    flakes.setColorAt(i, c);
+  }
+  flakes.instanceColor.needsUpdate = true;
+
+  const dummy = new THREE.Object3D();
+  const q = new THREE.Quaternion();
+  const flat = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0));
+  const crateCenter = new THREE.Vector3();
+  crateA.getWorldPosition(crateCenter);
+  crateCenter.x -= 0.4; crateCenter.y = 0;
+
+  let windOn = true, windAmt = 1;
+  const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const timeScale = reduceMotion ? 0.3 : 1;
+
+  function stepFlakes(dt, t) {
+    const gust = 0.7 + 0.45 * Math.sin(t * 0.37) + 0.25 * Math.sin(t * 1.13 + 1.7);
+    const target = windOn ? 1 : 0;
+    windAmt += (target - windAmt) * Math.min(1, dt * 1.5);
+    for (let i = 0; i < FLAKES; i++) {
+      const f = F[i], p = f.p;
+      const local = 0.6 + 0.5 * perlin(p.x * 0.08 - t * 0.5, p.z * 0.08 + f.phase);
+      const wx = 2.4 * gust * local * windAmt;
+      const wz = (0.5 + 0.6 * perlin(p.z * 0.1, t * 0.2)) * windAmt;
+      // swirl in the lee of the crates
+      const dx = p.x - crateCenter.x, dz = p.z - crateCenter.z, d2 = dx * dx + dz * dz + 0.4;
+      const swirl = windAmt * 3.2 / d2;
+      const wy = 0.55 * perlin(p.x * 0.2 + t * 0.7, p.z * 0.2 - f.phase) * windAmt + swirl * 0.25;
+
+      if (f.rest > 0) {                               // lying on the sand
+        f.rest -= dt * (0.3 + windAmt * gust);
+        if (f.rest <= 0 && windAmt > 0.3) { f.v.set(wx * 0.4, 1.2 + rand(), wz * 0.4); }
+        else { matrixFor(i, f, true); continue; }
+      }
+      const airX = wx - dz * swirl * 0.6, airZ = wz + dx * swirl * 0.6;
+      const k = f.drag;
+      f.v.x += (airX - f.v.x) * k * dt;
+      f.v.z += (airZ - f.v.z) * k * dt;
+      f.v.y += ((wy - 0.32) - f.v.y) * k * dt;     // slow fall, lifted by turbulence
+      p.addScaledVector(f.v, dt);
+
+      // keep flakes out of the crates (rough sphere)
+      const dy = p.y - 0.55, dd = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (dd < 1.05) { const s = 1.05 / dd; p.set(crateCenter.x + dx * s, 0.55 + dy * s, crateCenter.z + dz * s); f.v.multiplyScalar(0.3); }
+
+      const ground = 0.012 + (Math.abs(p.x) < 40 && Math.abs(p.z) < 40 ? 0.12 * fbm(p.x * 0.15, p.z * 0.15, 3) : 0);
+      if (p.y < ground) { p.y = ground; f.rest = 1 + rand() * 6; f.v.set(0, 0, 0); }
+      if (p.x > AREA + 4 || Math.abs(p.z) > AREA + 4 || p.y > 9) spawn(f, false);
+      f.angle += f.spin * dt * (0.3 + Math.min(1.5, f.v.length()));
+      matrixFor(i, f, false);
+    }
+    flakes.instanceMatrix.needsUpdate = true;
+  }
+  function matrixFor(i, f, resting) {
+    dummy.position.copy(f.p);
+    if (resting) dummy.quaternion.copy(flat).multiply(q.setFromAxisAngle(f.axis, f.phase * 0.05));
+    else dummy.quaternion.setFromAxisAngle(f.axis, f.angle);
+    dummy.scale.setScalar(f.size);
+    dummy.updateMatrix();
+    flakes.setMatrixAt(i, dummy.matrix);
+  }
+
+  // ---------- UI ----------
+  const windBtn = document.getElementById('wind');
+  windBtn.addEventListener('click', () => {
+    windOn = !windOn;
+    windBtn.textContent = windOn ? 'Pause wind' : 'Resume wind';
+    windBtn.setAttribute('aria-pressed', String(windOn));
+  });
+
+  function resize() {
+    const w = window.innerWidth, h = window.innerHeight;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.fov = w < h ? 58 : 42;
+    camera.updateProjectionMatrix();
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- loop ----------
+  const clock = new THREE.Clock();
+  let t = 0;
+  for (let i = 0; i < 120; i++) stepFlakes(1 / 30, (t += 1 / 30));  // warm up so the first frame looks lived-in
+  function frame() {
+    const dt = Math.min(clock.getDelta(), 0.05) * timeScale;
+    t += dt;
+    stepFlakes(dt, t);
+    controls.update();
+    sky.position.copy(camera.position);
+    renderer.render(scene, camera);
+    requestAnimationFrame(frame);
+  }
+  frame();
+})();
+</script>
+</body>
+</html>
